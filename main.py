@@ -14,7 +14,7 @@ from vector_db import QdrantStorage
 from agno.knowledge.knowledge import Knowledge
 from agno.vectordb.qdrant import Qdrant
 from auto_ingester import start_auto_ingestion, stop_auto_ingestion, get_ingestion_status
-from auto_ingester import start_auto_ingestion, stop_auto_ingestion, get_ingestion_status
+from marine_agents import create_marine_research_agent, create_data_analysis_agent, create_technical_support_agent
 
 # Configure logging
 logging.basicConfig(
@@ -38,18 +38,16 @@ if hf_token:
 else:
     logger.warning("Neither HF_TOKEN nor HUGGING_FACE_API_KEY found in environment variables")
 
-# Initialize FastAPI
+# Create FastAPI app with marine agents
 app = FastAPI(
-    title="Samudra RAG API",
-    description="Retrieval-Augmented Generation API for marine data",
-    version="1.0.0"
+    title="Samudra Marine Data API with AI Agents",
+    description="Retrieval-Augmented Generation API for marine data with AI agent collaboration",
+    version="2.0.0"
 )
 
 # Initialize vector database (legacy for search endpoint)
 vector_db = QdrantStorage()
 
-# Initialize Agno Knowledge base with built-in Qdrant support
-# Use sentence-transformers embedder instead of OpenAI
 from agno.knowledge.embedder.sentence_transformer import SentenceTransformerEmbedder
 
 knowledge_base = Knowledge(
@@ -62,7 +60,6 @@ knowledge_base = Knowledge(
     )
 )
 
-# Initialize conversational RAG agent with HuggingFace model
 import os
 rag_agent = Agent(
     model=HuggingFace(
@@ -124,10 +121,23 @@ class ChatResponse(BaseModel):
 # API Endpoints
 @app.get("/")
 async def root():
-    """Health check endpoint."""
+    """Root endpoint - API status."""
     return {
-        "message": "Samudra RAG API is running",
-        "version": "1.0.0",
+        "message": "Samudra Marine Data API with AI Agents is running",
+        "version": "2.0.0",
+        "features": ["RAG", "AI Agents", "Auto-Ingestion", "Marine Data Analysis"],
+        "agents": ["Marine Research Agent", "Data Analysis Agent", "Technical Support Agent"],
+        "status": "healthy"
+    }
+
+@app.get("/api/status")
+async def api_status():
+    """API status endpoint."""
+    return {
+        "message": "Samudra Marine Data API with AI Agents is running",
+        "version": "2.0.0",
+        "features": ["RAG", "AI Agents", "Auto-Ingestion", "Marine Data Analysis"],
+        "agents": ["Marine Research Agent", "Data Analysis Agent", "Technical Support Agent"],
         "status": "healthy"
     }
 
@@ -295,7 +305,129 @@ async def rebuild_ingestion_tracker():
         logger.error(f"Failed to rebuild tracker: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to rebuild tracker: {str(e)}")
 
-logger.info("RAG API application initialization completed")
+# Initialize marine agents for direct use
+logger.info("Initializing marine AI agents...")
+try:
+    marine_research_agent = create_marine_research_agent()
+    data_analysis_agent = create_data_analysis_agent()
+    technical_support_agent = create_technical_support_agent()
+    logger.info("✅ Marine AI agents initialized successfully")
+    logger.info("🔬 Marine Research Agent ready")
+    logger.info("📊 Data Analysis Agent ready")
+    logger.info("� Technical Support Agent ready")
+except Exception as e:
+    logger.error(f"❌ Failed to initialize marine agents: {e}")
+    marine_research_agent = None
+    data_analysis_agent = None
+    technical_support_agent = None
+
+logger.info("Samudra Marine Data API with AI Agents initialization completed")
+
+# Direct Agent Chat Endpoints
+@app.post("/agents/research/chat")
+async def chat_with_research_agent(request: ChatRequest):
+    """Chat directly with the Marine Research Agent."""
+    try:
+        if not marine_research_agent:
+            raise HTTPException(status_code=503, detail="Marine Research Agent not available")
+        
+        # Prepare conversation history
+        messages = []
+        for msg in request.history:
+            messages.append(Message(role=msg.role, content=msg.content))
+        
+        # Add current user message
+        messages.append(Message(role="user", content=request.message))
+        
+        # Get response from research agent
+        response = marine_research_agent.run(messages)
+        
+        return ChatResponse(
+            response=response.content if hasattr(response, 'content') else str(response),
+            sources=[],
+            conversation_id=str(uuid.uuid4())
+        )
+        
+    except Exception as e:
+        logger.error(f"Marine Research Agent chat failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Marine Research Agent chat failed: {str(e)}")
+
+@app.post("/agents/analysis/chat")
+async def chat_with_analysis_agent(request: ChatRequest):
+    """Chat directly with the Data Analysis Agent."""
+    try:
+        if not data_analysis_agent:
+            raise HTTPException(status_code=503, detail="Data Analysis Agent not available")
+        
+        # Prepare conversation history
+        messages = []
+        for msg in request.history:
+            messages.append(Message(role=msg.role, content=msg.content))
+        
+        # Add current user message
+        messages.append(Message(role="user", content=request.message))
+        
+        # Get response from analysis agent
+        response = data_analysis_agent.run(messages)
+        
+        return ChatResponse(
+            response=response.content if hasattr(response, 'content') else str(response),
+            sources=[],
+            conversation_id=str(uuid.uuid4())
+        )
+        
+    except Exception as e:
+        logger.error(f"Data Analysis Agent chat failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Data Analysis Agent chat failed: {str(e)}")
+
+@app.post("/agents/support/chat")
+async def chat_with_support_agent(request: ChatRequest):
+    """Chat directly with the Technical Support Agent."""
+    try:
+        if not technical_support_agent:
+            raise HTTPException(status_code=503, detail="Technical Support Agent not available")
+        
+        # Prepare conversation history
+        messages = []
+        for msg in request.history:
+            messages.append(Message(role=msg.role, content=msg.content))
+        
+        # Add current user message
+        messages.append(Message(role="user", content=request.message))
+        
+        # Get response from support agent
+        response = technical_support_agent.run(messages)
+        
+        return ChatResponse(
+            response=response.content if hasattr(response, 'content') else str(response),
+            sources=[],
+            conversation_id=str(uuid.uuid4())
+        )
+        
+    except Exception as e:
+        logger.error(f"Technical Support Agent chat failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Technical Support Agent chat failed: {str(e)}")
+
+@app.get("/agents/status")
+async def get_agents_status():
+    """Get the status of all marine agents."""
+    return {
+        "marine_research_agent": {
+            "name": "Marine Research Agent",
+            "status": "active" if marine_research_agent else "inactive",
+            "description": "Expert in oceanographic research and marine data analysis"
+        },
+        "data_analysis_agent": {
+            "name": "Data Analysis Agent", 
+            "status": "active" if data_analysis_agent else "inactive",
+            "description": "Expert in marine data statistical analysis and pattern recognition"
+        },
+        "technical_support_agent": {
+            "name": "Technical Support Agent",
+            "status": "active" if technical_support_agent else "inactive", 
+            "description": "Expert in system operations, data ingestion, and technical troubleshooting"
+        }
+    }
 
 # Startup event to initialize auto ingestion
 @app.on_event("startup")
@@ -318,3 +450,19 @@ async def shutdown_event():
         logger.info("Automated CSV ingestion system stopped")
     except Exception as e:
         logger.error(f"Error stopping auto ingestion: {e}")
+
+if __name__ == "__main__":
+    logger.info("Starting Samudra Marine Data API server with AI Agents...")
+    logger.info("Visit http://localhost:7777 for the main API")
+    logger.info("Visit http://localhost:7777/docs for API documentation")
+    logger.info("Visit http://localhost:7777/api/status for system status")
+    
+    # Use uvicorn to serve the FastAPI app
+    import uvicorn
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=7777,
+        reload=True,  # Enable reload for development
+        log_level="info"
+    )
