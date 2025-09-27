@@ -15,7 +15,7 @@ from vector_db import QdrantStorage
 
 
 class CSVIngestionPipeline:
-    def __init__(self, qdrant_url: str = "http://localhost:6333", collection_name: str = "AGRO dataset"):
+    def __init__(self, qdrant_url: str = "http://localhost:6333", collection_name: str = "marine_data_knowledge"):
         """Initialize the CSV ingestion pipeline."""
         self.vector_db = QdrantStorage(url=qdrant_url, collection=collection_name)
         self.processed_files = set()

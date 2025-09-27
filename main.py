@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import List, Optional
 import os
 from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from agno.agent import Agent, Message
@@ -45,25 +47,82 @@ app = FastAPI(
     version="2.0.0"
 )
 
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5500", "http://127.0.0.1:5500", "*"],  # Allow frontend origins
+    allow_credentials=True,
+    allow_methods=["*"],  # Allow all methods including OPTIONS
+    allow_headers=["*"],  # Allow all headers
+)
+
+# Mount static files for serving generated images
+app.mount("/static", StaticFiles(directory="generated_charts"), name="static")
+
 # Initialize vector database (legacy for search endpoint)
 vector_db = QdrantStorage()
 
 from agno.knowledge.embedder.sentence_transformer import SentenceTransformerEmbedder
 
+# Initialize embedder first to ensure consistency
+embedder = SentenceTransformerEmbedder(
+    id="sentence-transformers/all-MiniLM-L6-v2"  # Free, efficient model with 384 dimensions
+)
+
+# Initialize Qdrant with proper error handling for collection recreation
+try:
+    from qdrant_client import QdrantClient
+    from qdrant_client.models import Distance, VectorParams
+    
+    # Check if collection exists and recreate if dimensional mismatch
+    qdrant_client = QdrantClient(url="http://localhost:6333")
+    collection_name = "marine_data_knowledge"
+    
+    try:
+        # Try to get collection info
+        collection_info = qdrant_client.get_collection(collection_name)
+        logger.info(f"Existing collection found: {collection_name}")
+        
+        # Check if dimensions match (384 for all-MiniLM-L6-v2)
+        expected_dimensions = 384
+        if hasattr(collection_info, 'config') and hasattr(collection_info.config, 'params'):
+            current_dimensions = collection_info.config.params.vectors.size
+            if current_dimensions != expected_dimensions:
+                logger.warning(f"Dimension mismatch: expected {expected_dimensions}, found {current_dimensions}")
+                logger.info("Recreating collection with correct dimensions...")
+                qdrant_client.delete_collection(collection_name)
+                qdrant_client.create_collection(
+                    collection_name=collection_name,
+                    vectors_config=VectorParams(size=expected_dimensions, distance=Distance.COSINE)
+                )
+                logger.info("Collection recreated successfully")
+    except Exception as collection_error:
+        logger.warning(f"Collection check failed: {str(collection_error)}")
+        # Create collection if it doesn't exist
+        try:
+            qdrant_client.create_collection(
+                collection_name=collection_name,
+                vectors_config=VectorParams(size=384, distance=Distance.COSINE)
+            )
+            logger.info("New collection created successfully")
+        except Exception as create_error:
+            logger.error(f"Failed to create collection: {str(create_error)}")
+
+except Exception as qdrant_init_error:
+    logger.error(f"Qdrant initialization error: {str(qdrant_init_error)}")
+
 knowledge_base = Knowledge(
     vector_db=Qdrant(
         collection="marine_data_knowledge",
         url="http://localhost:6333",
-        embedder=SentenceTransformerEmbedder(
-            id="sentence-transformers/all-MiniLM-L6-v2"  # Free, efficient model with 384 dimensions
-        )
+        embedder=embedder
     )
 )
 
 import os
 rag_agent = Agent(
     model=HuggingFace(
-        id="openai/gpt-oss-120b",  # Original powerful model 
+        id="openai/gpt-oss-20b",  # Original powerful model 
         max_tokens=4096,
         temperature=0.7,
         api_key=hf_token,  # Explicitly pass the HuggingFace API key
@@ -79,6 +138,7 @@ rag_agent = Agent(
         "When discussing marine data, include relevant context about measurement conditions, locations, and time periods.",
         "If you don't find relevant information in the knowledge base, clearly state this and provide general guidance.",
         "Be conversational and helpful while maintaining scientific accuracy.",
+        "If there are any technical issues with the knowledge base, provide helpful marine science information based on your training.",
     ],
     markdown=True,
 )
@@ -95,7 +155,7 @@ class SearchResponse(BaseModel):
 
 class IngestionRequest(BaseModel):
     file_path: str
-    collection_name: Optional[str] = "AGRO dataset"
+    collection_name: Optional[str] = "marine_data_knowledge"
 
 class IngestionResponse(BaseModel):
     status: str
@@ -237,15 +297,46 @@ async def chat_with_agent(request: ChatRequest):
         # Get response from agent
         response = rag_agent.run(messages)
         
-        # Extract sources from the agent's knowledge search if available
+        # Extract sources from the agent's knowledge search with proper error handling
         sources = []
         if request.use_knowledge:
-            # Try to search knowledge base for relevant sources
             try:
-                search_results = knowledge_base.search(request.message, num_documents=3)
-                sources = [doc.name or "Unknown" for doc in search_results if hasattr(doc, 'name')]
+                # Use the vector_db search method with proper timeout and error handling
+                import concurrent.futures
+                
+                def safe_search():
+                    try:
+                        search_results = knowledge_base.vector_db.search(request.message, limit=3)
+                        found_sources = []
+                        if search_results:
+                            for result in search_results:
+                                source_name = "Unknown"
+                                if hasattr(result, 'metadata') and result.metadata:
+                                    source_name = result.metadata.get('source', result.metadata.get('name', 'Unknown'))
+                                elif hasattr(result, 'payload') and result.payload:
+                                    source_name = result.payload.get('source', result.payload.get('name', 'Unknown'))
+                                elif hasattr(result, 'name'):
+                                    source_name = result.name
+                                    
+                                if source_name and source_name != "Unknown":
+                                    found_sources.append(source_name)
+                        return found_sources
+                    except Exception as e:
+                        logger.warning(f"Vector search failed: {str(e)}")
+                        return []
+                
+                # Execute with timeout
+                with concurrent.futures.ThreadPoolExecutor() as executor:
+                    future = executor.submit(safe_search)
+                    try:
+                        sources = future.result(timeout=3.0)
+                    except concurrent.futures.TimeoutError:
+                        logger.warning("Knowledge search timed out")
+                        sources = []
+                    
             except Exception as e:
                 logger.warning(f"Could not retrieve sources: {str(e)}")
+                sources = []
         
         return ChatResponse(
             response=response.content if hasattr(response, 'content') else str(response),
@@ -435,7 +526,15 @@ async def startup_event():
     """Initialize automated CSV ingestion on startup"""
     logger.info("Starting automated CSV ingestion system...")
     try:
-        start_auto_ingestion(knowledge_base=knowledge_base)
+        # Initialize auto ingester with the correct collection name that matches knowledge base
+        from auto_ingester import initialize_auto_ingester
+        auto_ingester = initialize_auto_ingester(
+            knowledge_base=knowledge_base, 
+            collection_name="marine_data_knowledge"  # Match the knowledge base collection
+        )
+        # Force re-scan to populate the new collection
+        auto_ingester.scan_and_ingest_existing_files()
+        auto_ingester.start_file_watcher()
         logger.info("Automated CSV ingestion system started successfully")
     except Exception as e:
         logger.error(f"Failed to start auto ingestion: {e}")

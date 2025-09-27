@@ -8,7 +8,7 @@ from qdrant_client.models import VectorParams, Distance, PointStruct
 logger = logging.getLogger(__name__)
 
 class QdrantStorage:
-    def __init__(self, url="http://localhost:6333", collection="AGRO dataset", dim=384):
+    def __init__(self, url="http://localhost:6333", collection="marine_data_knowledge", dim=384):
         self.url = url
         self.collection = collection
         self.dim = dim

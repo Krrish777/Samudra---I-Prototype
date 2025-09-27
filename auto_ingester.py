@@ -74,7 +74,7 @@ class AutoCSVIngester:
     def __init__(self, 
                  data_folder: str = "data",
                  knowledge_base=None,
-                 collection_name: str = "marine_data"):
+                 collection_name: str = "marine_data_knowledge"):
         self.data_folder = Path(data_folder)
         self.knowledge_base = knowledge_base
         self.collection_name = collection_name
@@ -168,6 +168,22 @@ class AutoCSVIngester:
             logger.info("Existing data found in vector database, rebuilding tracker...")
             self._rebuild_tracker_from_vector_db(csv_files)
         
+        # Force re-ingestion if collection has insufficient data
+        expected_minimum_points = len(csv_files) * 10
+        current_points = 0
+        try:
+            from qdrant_client import QdrantClient
+            client = QdrantClient("http://localhost:6333")
+            collection_info = client.get_collection(self.collection_name)
+            current_points = collection_info.points_count
+        except Exception:
+            current_points = 0
+            
+        if current_points < expected_minimum_points:
+            logger.info(f"Collection under-populated ({current_points} < {expected_minimum_points}), clearing tracker to force re-ingestion")
+            self.tracker.ingested_files.clear()
+            self.tracker._save_tracker()
+        
         ingested_count = 0
         skipped_count = 0
         failed_count = 0
@@ -201,8 +217,30 @@ class AutoCSVIngester:
             return False
     
     def _rebuild_tracker_from_vector_db(self, csv_files):
-        """Rebuild tracker by assuming all CSV files were ingested if data exists in vector DB"""
+        """Rebuild tracker by checking if collection has sufficient data points"""
         logger.info("Rebuilding ingestion tracker from existing vector database data...")
+        
+        # Check if collection has sufficient data (should be thousands of points for 64 CSV files)
+        expected_minimum_points = len(csv_files) * 10  # At least 10 points per CSV file
+        current_points = 0
+        
+        try:
+            from qdrant_client import QdrantClient
+            client = QdrantClient("http://localhost:6333")
+            collection_info = client.get_collection(self.collection_name)
+            current_points = collection_info.points_count
+        except Exception as e:
+            logger.warning(f"Could not get collection info: {e}")
+            current_points = 0
+        
+        logger.info(f"Collection has {current_points} points, expected minimum: {expected_minimum_points}")
+        
+        if current_points < expected_minimum_points:
+            logger.info("Insufficient data in collection - will re-ingest all files")
+            # Don't mark files as ingested - let them be re-processed
+            return
+        
+        # Only mark as ingested if we have sufficient data
         for csv_file in csv_files:
             try:
                 # Mark file as ingested with current timestamp
@@ -289,7 +327,7 @@ class AutoCSVIngester:
 # Global ingester instance
 auto_ingester: Optional[AutoCSVIngester] = None
 
-def initialize_auto_ingester(knowledge_base=None, collection_name: str = "marine_data"):
+def initialize_auto_ingester(knowledge_base=None, collection_name: str = "marine_data_knowledge"):
     """Initialize the auto ingester"""
     global auto_ingester
     auto_ingester = AutoCSVIngester(
