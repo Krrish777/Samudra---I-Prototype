@@ -120,6 +120,70 @@ knowledge_base = Knowledge(
 )
 
 import os
+from typing import Optional
+
+# Custom knowledge retriever function that uses our working vector_db.search()
+def custom_knowledge_retriever(
+    query: str,
+    agent: Optional[Agent] = None,
+    num_documents: Optional[int] = None,
+    **kwargs
+) -> Optional[list[dict]]:
+    """
+    Custom knowledge retriever that uses our working vector database search.
+    This ensures the agent gets proper contexts, not just sources.
+    """
+    try:
+        logger.info(f"Custom retriever searching for: '{query}'")
+        
+        # Handle None num_documents parameter
+        if num_documents is None:
+            num_documents = 5  # Default value
+        
+        logger.info(f"Using num_documents: {num_documents}")
+        
+        # Use our working embedder and vector_db
+        query_embedding = embedder.get_embedding(query)
+        if not query_embedding:
+            logger.warning("Failed to generate query embedding")
+            return None
+            
+        # Use our working vector search with proper parameter
+        search_results = vector_db.search(query_embedding, top_k=num_documents)
+        
+        if not search_results or not search_results.get('contexts'):
+            logger.warning("No contexts found in vector search")
+            return None
+            
+        contexts = search_results.get('contexts', [])
+        sources = search_results.get('sources', [])
+        
+        logger.info(f"Custom retriever found {len(contexts)} contexts from {len(sources)} sources")
+        
+        # Format results for the agent (proper Document structure)
+        documents = []
+        for i, context in enumerate(contexts):
+            source_name = sources[i] if i < len(sources) else f"Unknown_{i}"
+            doc = {
+                "id": f"doc_{i}_{hash(context[:100]) % 10000}",  # Generate unique ID
+                "name": source_name,  # Document name (source file)
+                "content": context,   # The actual text content
+                "meta_data": {
+                    "source": source_name,
+                    "index": i,
+                    "type": "marine_data"
+                },
+                "size": len(context)  # Content size
+            }
+            documents.append(doc)
+            
+        logger.info(f"Formatted {len(documents)} documents for agent")
+        return documents
+        
+    except Exception as e:
+        logger.error(f"Custom knowledge retriever failed: {str(e)}")
+        return None
+
 rag_agent = Agent(
     model=HuggingFace(
         id="openai/gpt-oss-20b",  # Original powerful model 
@@ -129,14 +193,14 @@ rag_agent = Agent(
     ),
     name="Marine Data Assistant",
     role="Expert marine data analyst and research assistant",
-    knowledge=knowledge_base,
-    search_knowledge=True,
+    knowledge_retriever=custom_knowledge_retriever,  # Use our custom retriever
+    search_knowledge=True,  # Enable knowledge search
     instructions=[
         "You are an expert marine data analyst with access to extensive oceanographic datasets.",
         "Always search your knowledge base before answering questions about marine data.",
         "Provide accurate, evidence-based responses with proper source citations.",
         "When discussing marine data, include relevant context about measurement conditions, locations, and time periods.",
-        "If you don't find relevant information in the knowledge base, clearly state this and provide general guidance.",
+        "Use the provided context from the knowledge base to give detailed, specific answers.",
         "Be conversational and helpful while maintaining scientific accuracy.",
         "If there are any technical issues with the knowledge base, provide helpful marine science information based on your training.",
     ],
@@ -174,6 +238,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     response: str
     sources: List[str] = []
+    contexts: List[str] = []  # Add contexts for debugging
     conversation_id: Optional[str] = None
 
 
@@ -205,13 +270,17 @@ async def api_status():
 async def search_content(query: SearchQuery):
     """Search for similar content in the vector database."""
     try:
-        # Generate embedding for the query
-        query_embeddings = embed_texts([query.query])
-        if not query_embeddings:
+        # Use the same embedder as the knowledge base for consistency
+        query_embedding = embedder.get_embedding(query.query)
+        if not query_embedding:
             raise HTTPException(status_code=500, detail="Failed to generate query embedding")
         
-        # Search in vector database
-        results = vector_db.search(query_embeddings[0], top_k=query.top_k)
+        logger.info(f"Searching for: '{query.query}' with embedding dimension: {len(query_embedding)}")
+        
+        # Search in vector database using consistent collection
+        results = vector_db.search(query_embedding, top_k=query.top_k)
+        
+        logger.info(f"Found {len(results['contexts'])} relevant chunks")
         
         return SearchResponse(
             contexts=results["contexts"],
@@ -241,17 +310,27 @@ async def ingest_csv(request: IngestionRequest, background_tasks: BackgroundTask
                     logger.error("No chunks generated from CSV file")
                     return
                 
-                # Generate embeddings
-                embeddings = embed_texts(chunks)
+                # Generate embeddings using consistent embedder
+                embeddings = [embedder.get_embedding(chunk) for chunk in chunks]
+                embeddings = [emb for emb in embeddings if emb is not None]  # Filter None values
+                
                 if not embeddings:
                     logger.error("Failed to generate embeddings")
                     return
                 
+                if len(embeddings) != len(chunks):
+                    logger.warning(f"Embedding count mismatch: {len(embeddings)} embeddings for {len(chunks)} chunks")
+                    # Adjust chunks to match embeddings
+                    chunks = chunks[:len(embeddings)]
+                
+                logger.info(f"Generated {len(embeddings)} embeddings with dimension {len(embeddings[0]) if embeddings else 0}")
+                
                 # Store in traditional vector database for search endpoint
                 ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"{file_path.name}:{i}")) for i in range(len(chunks))]
-                payloads = [{"source": file_path.name, "text": chunks[i]} for i in range(len(chunks))]
+                payloads = [{"source": file_path.name, "text": chunks[i], "file_path": str(file_path)} for i in range(len(chunks))]
                 
-                db = QdrantStorage(collection=request.collection_name)
+                # Use the same collection as knowledge base
+                db = QdrantStorage(collection="marine_data_knowledge")
                 db.upsert(ids, embeddings, payloads)
                 
                 # Also add to Agno knowledge base for conversational RAG
@@ -294,53 +373,36 @@ async def chat_with_agent(request: ChatRequest):
         # Add current user message
         messages.append(Message(role="user", content=request.message))
         
-        # Get response from agent
+        # Get response from agent (now with proper context from custom retriever)
         response = rag_agent.run(messages)
         
-        # Extract sources from the agent's knowledge search with proper error handling
+        # Extract sources from the custom retriever's recent search
         sources = []
+        contexts = []
+        
         if request.use_knowledge:
             try:
-                # Use the vector_db search method with proper timeout and error handling
-                import concurrent.futures
-                
-                def safe_search():
-                    try:
-                        search_results = knowledge_base.vector_db.search(request.message, limit=3)
-                        found_sources = []
-                        if search_results:
-                            for result in search_results:
-                                source_name = "Unknown"
-                                if hasattr(result, 'metadata') and result.metadata:
-                                    source_name = result.metadata.get('source', result.metadata.get('name', 'Unknown'))
-                                elif hasattr(result, 'payload') and result.payload:
-                                    source_name = result.payload.get('source', result.payload.get('name', 'Unknown'))
-                                elif hasattr(result, 'name'):
-                                    source_name = result.name
-                                    
-                                if source_name and source_name != "Unknown":
-                                    found_sources.append(source_name)
-                        return found_sources
-                    except Exception as e:
-                        logger.warning(f"Vector search failed: {str(e)}")
-                        return []
-                
-                # Execute with timeout
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(safe_search)
-                    try:
-                        sources = future.result(timeout=3.0)
-                    except concurrent.futures.TimeoutError:
-                        logger.warning("Knowledge search timed out")
-                        sources = []
+                # Get fresh search results for source tracking
+                query_embedding = embedder.get_embedding(request.message)
+                if query_embedding:
+                    search_results = vector_db.search(query_embedding, top_k=3)
+                    if search_results:
+                        sources = search_results.get('sources', [])
+                        contexts = search_results.get('contexts', [])
+                        logger.info(f"Found {len(contexts)} contexts and {len(sources)} sources")
+                    else:
+                        logger.warning("No search results found")
+                else:
+                    logger.warning("Failed to generate query embedding")
                     
             except Exception as e:
                 logger.warning(f"Could not retrieve sources: {str(e)}")
-                sources = []
+                sources = ["Marine Data Repository"]  # Fallback source
         
         return ChatResponse(
             response=response.content if hasattr(response, 'content') else str(response),
             sources=list(set(sources)),  # Remove duplicates
+            contexts=contexts,  # Include contexts for debugging
             conversation_id=str(uuid.uuid4())
         )
         
@@ -353,7 +415,17 @@ async def list_collections():
     """List available collections in the vector database."""
     try:
         collections = vector_db.client.get_collections()
-        return {"collections": [col.name for col in collections.collections]}
+        collection_names = []
+        
+        if hasattr(collections, 'collections'):
+            for col in collections.collections:
+                if hasattr(col, 'name'):
+                    collection_names.append(col.name)
+                else:
+                    # Fallback: try to get name from string representation
+                    collection_names.append(str(col))
+        
+        return {"collections": collection_names}
     except Exception as e:
         logger.error(f"Failed to list collections: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to list collections: {str(e)}")

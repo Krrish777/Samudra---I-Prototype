@@ -82,26 +82,82 @@ class QdrantStorage:
             raise ValueError(f"Query vector dimension mismatch: got {len(query_vector)}, expected {self.dim}")
         
         try:
+            # Check collection has points
+            collection_info = self.client.get_collection(self.collection)
+            points_count = collection_info.points_count
+            logger.info(f"Collection '{self.collection}' has {points_count} points")
+            
+            if points_count == 0:
+                logger.warning(f"Collection '{self.collection}' is empty!")
+                return {"contexts": [], "sources": []}
+            
             results = self.client.search(
                 collection_name=self.collection,
                 query_vector=query_vector,
                 with_payload=True,
-                limit=top_k
+                limit=min(top_k, points_count),  # Don't search for more than available
+                score_threshold=0.1  # Add minimum similarity threshold
             )
             
             contexts = []
             sources = set()
             
-            for result in results:
-                payload = getattr(result, 'payload', None) or {}
-                text = payload.get('text', '')
-                source = payload.get('source', '')
-                
-                if text:
-                    contexts.append(text)
-                    sources.add(source)
+            logger.info(f"Raw search returned {len(results)} results")
             
-            logger.info(f"Search completed, found {len(contexts)} results")
+            # Debug: Print result structure for the first result
+            if results and logger.isEnabledFor(logging.DEBUG):
+                first_result = results[0]
+                logger.debug(f"First result type: {type(first_result)}")
+                logger.debug(f"First result attributes: {dir(first_result)}")
+                if hasattr(first_result, '__dict__'):
+                    logger.debug(f"First result __dict__: {first_result.__dict__}")
+            
+            for i, result in enumerate(results):
+                try:
+                    # Handle different ways to access payload and score
+                    if hasattr(result, 'payload'):
+                        payload = result.payload or {}
+                    elif hasattr(result, 'dict') and callable(result.dict):
+                        result_dict = result.dict()
+                        payload = result_dict.get('payload', {})
+                    else:
+                        payload = {}
+                    
+                    text = payload.get('text', '')
+                    source = payload.get('source', f'Unknown_{i}')
+                    
+                    # Handle score access safely
+                    if hasattr(result, 'score'):
+                        score = result.score
+                    elif hasattr(result, 'dict') and callable(result.dict):
+                        score = result.dict().get('score', 0.0)
+                    else:
+                        score = 0.0
+                    
+                    logger.debug(f"Result {i+1}: score={score:.3f}, source='{source}', text_length={len(text)}")
+                    
+                    if text and len(text.strip()) > 10:  # Only include meaningful text
+                        contexts.append(text)
+                        if source and source != f'Unknown_{i}':
+                            sources.add(source)
+                            
+                except Exception as result_error:
+                    logger.warning(f"Error processing result {i}: {result_error}")
+                    # Try to extract at least some data
+                    try:
+                        text = str(getattr(result, 'text', ''))
+                        if text and len(text.strip()) > 10:
+                            contexts.append(text)
+                            sources.add(f'Unknown_result_{i}')
+                    except:
+                        logger.warning(f"Could not extract any data from result {i}")
+                        continue
+            
+            logger.info(f"Search completed: {len(contexts)} contexts from {len(sources)} sources")
+            
+            if not contexts:
+                logger.warning("No relevant contexts found - check if data was properly ingested")
+            
             return {"contexts": contexts, "sources": list(sources)}
             
         except Exception as e:
